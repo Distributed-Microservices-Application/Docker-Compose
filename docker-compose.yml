@@ -1,0 +1,77 @@
+# Runs Service-A (Go gRPC), Service-B (Node.js) and PostgreSQL together.
+#
+#   docker compose up --build -d            # start the stack
+#   docker compose run --rm client 5 7      # send two numbers to Service-A
+#   curl localhost:3000/sum                  # see the running total in Service-B
+#   docker compose down                      # stop (keep data)
+#   docker compose down -v                   # stop and delete the database volume
+
+name: distributed-sum
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: sums
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d sums"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  service-b:
+    build:
+      context: ../Service-B
+    environment:
+      PORT: "3000"
+      DATABASE_URL: postgres://postgres:postgres@db:5432/sums
+    ports:
+      - "3000:3000"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  service-a:
+    build:
+      context: ../Service-A
+      target: server
+    environment:
+      SERVICE_B_URL: http://service-b:3000
+    ports:
+      - "50051:50051"
+    depends_on:
+      service-b:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # One-shot helper: `docker compose run --rm client 5 7`
+  client:
+    profiles: ["tools"]
+    build:
+      context: ../Service-A
+      target: client
+    environment:
+      SERVICE_A_ADDR: service-a:50051
+    depends_on:
+      - service-a
+    restart: "no"
+
+volumes:
+  pgdata:
