@@ -3,13 +3,15 @@
 Runs the whole distributed stack:
 
 ```
-client ──gRPC──▶ Service-A ──HTTP POST /add──▶ Service-B ──▶ PostgreSQL
+client ──gRPC──▶ Service-A ──Kafka(topic: service-a.sums)──▶ Service-B ──▶ PostgreSQL
 ```
 
 - **Service-A** (Go, gRPC, port `50051`) receives two numbers, computes their
-  sum, and forwards the result to Service-B.
-- **Service-B** (Node.js, HTTP, port `3000`) adds the received number to a
-  running total stored in PostgreSQL.
+  sum, and publishes the result to Kafka.
+- **Kafka** (Apache Kafka, KRaft mode) transports sum events from Service-A to
+  Service-B.
+- **Service-B** (Node.js, HTTP, port `3000`) consumes sum events and adds them
+  to a running total stored in PostgreSQL.
 - **db** (PostgreSQL 17, port `5432`, internal only) stores the running total.
 
 ## Requirements
@@ -24,8 +26,9 @@ From this directory:
 docker compose up --build -d
 ```
 
-Compose builds both services and starts them in dependency order. Service-B
-waits for PostgreSQL to become healthy, and Service-A waits for Service-B.
+Compose builds the services and starts them in dependency order. Kafka and
+PostgreSQL start first; Service-B waits for both and consumes Kafka messages;
+Service-A waits for Kafka and Service-B.
 
 ## Send two numbers to Service-A
 
