@@ -24,6 +24,21 @@ services:
       retries: 12
     restart: unless-stopped
 
+  service-a-db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: service_a
+    volumes:
+      - service_a_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d service_a"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
   kafka:
     image: apache/kafka:3.8.0
     environment:
@@ -86,10 +101,13 @@ services:
     environment:
       KAFKA_BROKERS: kafka:9092
       KAFKA_TOPIC: service-a.sums
+      DATABASE_URL: postgres://postgres:postgres@service-a-db:5432/service_a?sslmode=disable
     ports:
       - "50051:50051"
     depends_on:
       kafka:
+        condition: service_healthy
+      service-a-db:
         condition: service_healthy
       service-b:
         condition: service_healthy
@@ -109,4 +127,5 @@ services:
 
 volumes:
   pgdata:
+  service_a_pgdata:
   kafkadata:

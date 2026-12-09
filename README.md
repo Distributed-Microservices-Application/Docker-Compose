@@ -3,16 +3,19 @@
 Runs the whole distributed stack:
 
 ```
-client ──gRPC──▶ Service-A ──Kafka(topic: service-a.sums)──▶ Service-B ──▶ PostgreSQL
+client ──gRPC──▶ Service-A ──(DB outbox)──▶ Service-A worker ──Kafka(topic: service-a.sums)──▶ Service-B ──▶ PostgreSQL
 ```
 
 - **Service-A** (Go, gRPC, port `50051`) receives two numbers, computes their
-  sum, and publishes the result to Kafka.
+  sum, and writes it to a PostgreSQL **outbox table**.
+- **Service-A outbox worker** (runs inside Service-A) polls pending outbox rows
+  every **3 seconds** and publishes them to Kafka.
 - **Kafka** (Apache Kafka, KRaft mode) transports sum events from Service-A to
   Service-B.
 - **Service-B** (Node.js, HTTP, port `3000`) consumes sum events and adds them
   to a running total stored in PostgreSQL.
-- **db** (PostgreSQL 17, port `5432`, internal only) stores the running total.
+- **db** (PostgreSQL 17) stores Service-B's running total.
+- **service-a-db** (PostgreSQL 17) stores Service-A's outbox messages.
 
 ## Requirements
 
@@ -26,9 +29,9 @@ From this directory:
 docker compose up --build -d
 ```
 
-Compose builds the services and starts them in dependency order. Kafka and
-PostgreSQL start first; Service-B waits for both and consumes Kafka messages;
-Service-A waits for Kafka and Service-B.
+Compose builds the services and starts them in dependency order. PostgreSQL
+instances and Kafka start first; Service-B waits for its DB and Kafka; Service-A
+waits for its outbox DB, Kafka, and Service-B.
 
 ## Send two numbers to Service-A
 
@@ -47,29 +50,18 @@ docker compose run --rm client -- -3 10
 # -3 + 10 = 7
 ```
 
-If the `client` image has not been built yet, the first `run` builds it
-automatically. Use `docker compose run --rm --build client 5 7` to force a
-rebuild after changing Service-A's client code.
-
 ## Check the running total in Service-B
 
-Every successful Service-A call adds its sum to Service-B's total:
+Every successful Service-A call is first stored in Service-A's outbox DB, then
+published to Kafka by the worker (every 3s), then consumed by Service-B:
 
 ```bash
 curl localhost:3000/sum
 # {"total":19}
 ```
 
-Service-B records the sum as a 64-bit integer, so values beyond JavaScript's
-safe integer range come back as a JSON string:
-
-```bash
-docker compose run --rm client 9007199254740993 1
-# 9007199254740993 + 1 = 9007199254740994
-
-curl localhost:3000/sum
-# {"total":"9007199254741013"}   (previous total + 9007199254740994)
-```
+If you check immediately after the gRPC call, wait a few seconds for the outbox
+worker + Kafka consumer to process the message.
 
 Useful Service-B endpoints:
 
@@ -89,26 +81,30 @@ docker compose logs -f service-a service-b
 ## Stop the stack
 
 ```bash
-docker compose down        # stop containers, keep the database volume
-docker compose down -v     # stop containers and delete the stored total
+docker compose down        # stop containers, keep the database volumes
+docker compose down -v     # stop containers and delete stored totals/outbox data
 ```
 
 ## Ports
 
-| Service        | Host port | Container port |
-| -------------- | --------- | -------------- |
-| Service-A gRPC | `50051`   | `50051`        |
-| Service-B HTTP | `3000`    | `3000`         |
-| PostgreSQL     | –         | `5432`         |
+| Service          | Host port | Container port |
+| ---------------- | --------- | -------------- |
+| Service-A gRPC   | `50051`   | `50051`        |
+| Service-B HTTP   | `3000`    | `3000`         |
+| PostgreSQL (B)   | –         | `5432`         |
+| PostgreSQL (A)   | –         | `5432`         |
+| Kafka            | –         | `9092`         |
 
 ## Configuration
 
-| Service   | Variable         | Default                     | Purpose                          |
-| --------- | ---------------- | --------------------------- | -------------------------------- |
-| Service-A | `SERVICE_B_URL`  | `http://localhost:3000`     | Where to forward computed sums   |
-| Service-A | `LISTEN_ADDR`    | `:50051`                    | gRPC listen address              |
-| Service-B | `DATABASE_URL`   | local Postgres connection   | PostgreSQL connection string     |
-| Service-B | `PORT`           | `3000`                      | HTTP listen port                 |
-
-The values in `docker-compose.yml` are set so the containers reach each other
-by service name (`service-b`, `db`).
+| Service   | Variable         | Default (compose)                           | Purpose                          |
+| --------- | ---------------- | ------------------------------------------- | -------------------------------- |
+| Service-A | `DATABASE_URL`   | `postgres://...@service-a-db:5432/service_a`| Outbox PostgreSQL connection     |
+| Service-A | `KAFKA_BROKERS`  | `kafka:9092`                                | Kafka brokers                    |
+| Service-A | `KAFKA_TOPIC`    | `service-a.sums`                            | Kafka topic for sum events       |
+| Service-A | `LISTEN_ADDR`    | `:50051`                                    | gRPC listen address              |
+| Service-B | `DATABASE_URL`   | `postgres://...@db:5432/sums`               | PostgreSQL connection string     |
+| Service-B | `KAFKA_BROKERS`  | `kafka:9092`                                | Kafka brokers                    |
+| Service-B | `KAFKA_TOPIC`    | `service-a.sums`                            | Kafka topic to consume           |
+| Service-B | `KAFKA_GROUP_ID` | `service-b-sum-consumer`                    | Kafka consumer group             |
+| Service-B | `PORT`           | `3000`                                      | HTTP listen port                 |
