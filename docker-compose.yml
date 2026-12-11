@@ -102,8 +102,10 @@ services:
       KAFKA_BROKERS: kafka:9092
       KAFKA_TOPIC: service-a.sums
       DATABASE_URL: postgres://postgres:postgres@service-a-db:5432/service_a?sslmode=disable
+      METRICS_ADDR: ":9101"
     ports:
       - "50051:50051"
+      - "9101:9101"
     depends_on:
       kafka:
         condition: service_healthy
@@ -125,7 +127,41 @@ services:
       - service-a
     restart: "no"
 
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.enable-lifecycle
+    volumes:
+      - ../prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "9090:9090"
+    depends_on:
+      - service-a
+      - service-b
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.5.2
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ../grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3001:3000"
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
 volumes:
   pgdata:
   service_a_pgdata:
   kafkadata:
+  prometheus_data:
+  grafana_data:

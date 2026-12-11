@@ -4,18 +4,27 @@ Runs the whole distributed stack:
 
 ```
 client ──gRPC──▶ Service-A ──(DB outbox)──▶ Service-A worker ──Kafka(topic: service-a.sums)──▶ Service-B ──▶ PostgreSQL
+                                                                                                      │
+                                                                                                      ├── /metrics
+Prometheus ──scrapes──▶ Service-A :9101/metrics ───────────────────────────────────────────────────────┘
+      │
+      └──scrapes──▶ Service-B :3000/metrics
+Grafana ──queries──▶ Prometheus
 ```
 
 - **Service-A** (Go, gRPC, port `50051`) receives two numbers, computes their
-  sum, and writes it to a PostgreSQL **outbox table**.
+  sum, and writes it to a PostgreSQL **outbox table**. It also exposes
+  Prometheus metrics on `:9101/metrics`.
 - **Service-A outbox worker** (runs inside Service-A) polls pending outbox rows
   every **3 seconds** and publishes them to Kafka.
 - **Kafka** (Apache Kafka, KRaft mode) transports sum events from Service-A to
   Service-B.
 - **Service-B** (Node.js, HTTP, port `3000`) consumes sum events and adds them
-  to a running total stored in PostgreSQL.
+  to a running total stored in PostgreSQL. It also exposes `/metrics`.
 - **db** (PostgreSQL 17) stores Service-B's running total.
 - **service-a-db** (PostgreSQL 17) stores Service-A's outbox messages.
+- **Prometheus** scrapes Service-A/Service-B metrics.
+- **Grafana** visualizes the metrics (pre-provisioned datasource + dashboard).
 
 ## Requirements
 
@@ -85,12 +94,27 @@ docker compose down        # stop containers, keep the database volumes
 docker compose down -v     # stop containers and delete stored totals/outbox data
 ```
 
+## Monitoring (Prometheus + Grafana)
+
+The compose stack includes monitoring out of the box:
+
+- Prometheus UI: http://localhost:9090
+- Grafana UI: http://localhost:3001 (admin / admin)
+- Service-A metrics: http://localhost:9101/metrics
+- Service-B metrics: http://localhost:3000/metrics
+
+Grafana is auto-provisioned with a Prometheus datasource and a dashboard named
+**"Distributed Sum Overview"**.
+
 ## Ports
 
 | Service          | Host port | Container port |
 | ---------------- | --------- | -------------- |
 | Service-A gRPC   | `50051`   | `50051`        |
+| Service-A metrics| `9101`    | `9101`         |
 | Service-B HTTP   | `3000`    | `3000`         |
+| Prometheus       | `9090`    | `9090`         |
+| Grafana          | `3001`    | `3000`         |
 | PostgreSQL (B)   | –         | `5432`         |
 | PostgreSQL (A)   | –         | `5432`         |
 | Kafka            | –         | `9092`         |
@@ -103,6 +127,7 @@ docker compose down -v     # stop containers and delete stored totals/outbox dat
 | Service-A | `KAFKA_BROKERS`  | `kafka:9092`                                | Kafka brokers                    |
 | Service-A | `KAFKA_TOPIC`    | `service-a.sums`                            | Kafka topic for sum events       |
 | Service-A | `LISTEN_ADDR`    | `:50051`                                    | gRPC listen address              |
+| Service-A | `METRICS_ADDR`   | `:9101`                                     | Prometheus metrics/health HTTP server |
 | Service-B | `DATABASE_URL`   | `postgres://...@db:5432/sums`               | PostgreSQL connection string     |
 | Service-B | `KAFKA_BROKERS`  | `kafka:9092`                                | Kafka brokers                    |
 | Service-B | `KAFKA_TOPIC`    | `service-a.sums`                            | Kafka topic to consume           |
