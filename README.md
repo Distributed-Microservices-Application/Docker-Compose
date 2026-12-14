@@ -1,135 +1,110 @@
 # Docker-Compose
 
-Runs the whole distributed stack:
+Runs the full distributed stack locally.
 
-```
-client ──gRPC──▶ Service-A ──(DB outbox)──▶ Service-A worker ──Kafka(topic: service-a.sums)──▶ Service-B ──▶ PostgreSQL
-                                                                                                      │
-                                                                                                      ├── /metrics
-Prometheus ──scrapes──▶ Service-A :9101/metrics ───────────────────────────────────────────────────────┘
-      │
-      └──scrapes──▶ Service-B :3000/metrics
-Grafana ──queries──▶ Prometheus
+## Stack
+
+```mermaid
+flowchart LR
+    Client[Client / k6] -->|gRPC Add(a,b)| A[Service-A :50051]
+    A -->|INSERT pending sum| ADB[(service-a-db\nPostgres)]
+    W[Outbox Worker\nevery 3s] -->|claim pending| ADB
+    W -->|publish sum event| K[(Kafka\nservice-a.sums)]
+    K -->|consume| B[Service-B :3000]
+    B -->|UPDATE running total| BDB[(db\nPostgres)]
+    User[User] -->|GET /sum| B
+
+    P[Prometheus :9090] -->|scrape /metrics| A
+    P -->|scrape /metrics| B
+    G[Grafana :3001] -->|query| P
 ```
 
-- **Service-A** (Go, gRPC, port `50051`) receives two numbers, computes their
-  sum, and writes it to a PostgreSQL **outbox table**. It also exposes
-  Prometheus metrics on `:9101/metrics`.
-- **Service-A outbox worker** (runs inside Service-A) polls pending outbox rows
-  every **3 seconds** and publishes them to Kafka.
-- **Kafka** (Apache Kafka, KRaft mode) transports sum events from Service-A to
-  Service-B.
-- **Service-B** (Node.js, HTTP, port `3000`) consumes sum events and adds them
-  to a running total stored in PostgreSQL. It also exposes `/metrics`.
+- **Service-A** (Go, gRPC, `:50051`) receives two numbers, returns the sum, and writes it to a PostgreSQL outbox. Exposes Prometheus metrics on `:9101/metrics`.
+- **Outbox worker** (inside Service-A) polls pending outbox rows every **3 seconds** and publishes them to Kafka.
+- **Kafka** (Apache Kafka, KRaft, no Zookeeper) transports sum events.
+- **Service-B** (Node.js, HTTP, `:3000`) consumes sum events and adds them to a running total in PostgreSQL. Exposes `/metrics`.
 - **db** (PostgreSQL 17) stores Service-B's running total.
 - **service-a-db** (PostgreSQL 17) stores Service-A's outbox messages.
-- **Prometheus** scrapes Service-A/Service-B metrics.
-- **Grafana** visualizes the metrics (pre-provisioned datasource + dashboard).
+- **Prometheus** scrapes metrics.
+- **Grafana** visualizes metrics (pre-provisioned datasource + dashboard).
 
 ## Requirements
 
 - Docker Engine + Docker Compose v2+
 
-## Start the stack
-
-From this directory:
+## Start
 
 ```bash
 docker compose up --build -d
 ```
 
-Compose builds the services and starts them in dependency order. PostgreSQL
-instances and Kafka start first; Service-B waits for its DB and Kafka; Service-A
-waits for its outbox DB, Kafka, and Service-B.
+Compose starts dependencies in order (Postgres/Kafka healthy before services that depend on them).
 
-## Send two numbers to Service-A
+## Send two numbers and read the result
 
-The stack includes a one-shot `client` helper (in the `tools` profile). It
-connects to Service-A inside the Compose network:
+Send numbers via the one-shot gRPC client (profile `tools`):
 
 ```bash
 docker compose run --rm client 5 7
 # 5 + 7 = 12
 ```
 
-Negative numbers need a `--` so Go's flag parser does not treat them as flags:
+Negative numbers need `--` so Go's flag parser doesn't treat them as flags:
 
 ```bash
 docker compose run --rm client -- -3 10
 # -3 + 10 = 7
 ```
 
-## Check the running total in Service-B
-
-Every successful Service-A call is first stored in Service-A's outbox DB, then
-published to Kafka by the worker (every 3s), then consumed by Service-B:
+Read the running total from Service-B (wait a few seconds for the 3s outbox poll + consumer):
 
 ```bash
-curl localhost:3000/sum
+curl http://localhost:3000/sum
 # {"total":19}
 ```
 
-If you check immediately after the gRPC call, wait a few seconds for the outbox
-worker + Kafka consumer to process the message.
-
-Useful Service-B endpoints:
-
-| Method | Path      | Description                |
-| ------ | --------- | -------------------------- |
-| `GET`  | `/sum`    | Current running total      |
-| `POST` | `/add`    | Add `{"number": N}`        |
-| `GET`  | `/health` | Database health check      |
-
-## Logs and status
+## Useful commands
 
 ```bash
 docker compose ps
 docker compose logs -f service-a service-b
+docker compose down        # stop, keep volumes
+docker compose down -v     # stop and delete DB/outbox/Kafka volumes
 ```
 
-## Stop the stack
+## Endpoints / Ports
 
-```bash
-docker compose down        # stop containers, keep the database volumes
-docker compose down -v     # stop containers and delete stored totals/outbox data
-```
-
-## Monitoring (Prometheus + Grafana)
-
-The compose stack includes monitoring out of the box:
-
-- Prometheus UI: http://localhost:9090
-- Grafana UI: http://localhost:3001 (admin / admin)
-- Service-A metrics: http://localhost:9101/metrics
-- Service-B metrics: http://localhost:3000/metrics
-
-Grafana is auto-provisioned with a Prometheus datasource and a dashboard named
-**"Distributed Sum Overview"**.
-
-## Ports
-
-| Service          | Host port | Container port |
-| ---------------- | --------- | -------------- |
-| Service-A gRPC   | `50051`   | `50051`        |
-| Service-A metrics| `9101`    | `9101`         |
-| Service-B HTTP   | `3000`    | `3000`         |
-| Prometheus       | `9090`    | `9090`         |
-| Grafana          | `3001`    | `3000`         |
-| PostgreSQL (B)   | –         | `5432`         |
-| PostgreSQL (A)   | –         | `5432`         |
-| Kafka            | –         | `9092`         |
+| Service | Host port | Container port | Notes |
+|---|---:|---:|---|
+| Service-A gRPC | `50051` | `50051` | `Calculator.Add` |
+| Service-A metrics | `9101` | `9101` | `/metrics`, `/healthz` |
+| Service-B HTTP | `3000` | `3000` | `/sum`, `/add`, `/health`, `/metrics` |
+| Prometheus | `9090` | `9090` | UI / PromQL |
+| Grafana | `3001` | `3000` | admin / admin |
+| PostgreSQL (Service-B) | internal | `5432` | volume `pgdata` |
+| PostgreSQL (Service-A) | internal | `5432` | volume `service_a_pgdata` |
+| Kafka | internal | `9092` | volume `kafkadata` |
 
 ## Configuration
 
-| Service   | Variable         | Default (compose)                           | Purpose                          |
-| --------- | ---------------- | ------------------------------------------- | -------------------------------- |
-| Service-A | `DATABASE_URL`   | `postgres://...@service-a-db:5432/service_a`| Outbox PostgreSQL connection     |
-| Service-A | `KAFKA_BROKERS`  | `kafka:9092`                                | Kafka brokers                    |
-| Service-A | `KAFKA_TOPIC`    | `service-a.sums`                            | Kafka topic for sum events       |
-| Service-A | `LISTEN_ADDR`    | `:50051`                                    | gRPC listen address              |
-| Service-A | `METRICS_ADDR`   | `:9101`                                     | Prometheus metrics/health HTTP server |
-| Service-B | `DATABASE_URL`   | `postgres://...@db:5432/sums`               | PostgreSQL connection string     |
-| Service-B | `KAFKA_BROKERS`  | `kafka:9092`                                | Kafka brokers                    |
-| Service-B | `KAFKA_TOPIC`    | `service-a.sums`                            | Kafka topic to consume           |
-| Service-B | `KAFKA_GROUP_ID` | `service-b-sum-consumer`                    | Kafka consumer group             |
-| Service-B | `PORT`           | `3000`                                      | HTTP listen port                 |
+| Service | Variable | Default (compose) | Purpose |
+|---|---|---|---|
+| Service-A | `DATABASE_URL` | `postgres://...@service-a-db:5432/service_a` | Outbox PostgreSQL connection |
+| Service-A | `KAFKA_BROKERS` | `kafka:9092` | Kafka brokers |
+| Service-A | `KAFKA_TOPIC` | `service-a.sums` | Kafka topic for sum events |
+| Service-A | `LISTEN_ADDR` | `:50051` | gRPC listen address |
+| Service-A | `METRICS_ADDR` | `:9101` | Metrics/health HTTP server |
+| Service-B | `DATABASE_URL` | `postgres://...@db:5432/sums` | PostgreSQL connection string |
+| Service-B | `KAFKA_BROKERS` | `kafka:9092` | Kafka brokers |
+| Service-B | `KAFKA_TOPIC` | `service-a.sums` | Kafka topic to consume |
+| Service-B | `KAFKA_GROUP_ID` | `service-b-sum-consumer` | Kafka consumer group |
+| Service-B | `PORT` | `3000` | HTTP listen port |
+
+## Monitoring
+
+- Prometheus: http://localhost:9090
+- Grafana: http://localhost:3001 (`admin` / `admin`, dashboard: "Distributed Sum Overview")
+- Service-A metrics: http://localhost:9101/metrics
+- Service-B metrics: http://localhost:3000/metrics
+
+See also: [`../prometheus/README.md`](../prometheus/README.md), [`../grafana/README.md`](../grafana/README.md).
